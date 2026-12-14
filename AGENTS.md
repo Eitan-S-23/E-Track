@@ -1,5 +1,25 @@
 # Agent Build Guide
 
+## 当前扩展任务入口（路书与导航 RB17.2）
+
+原 OTA 与 App 项目已完成，保留原方案、冻结契约和验收记录供兼容性核对与追溯。
+路书、导航、骑行轨迹和离线地图扩展统一按以下规则执行。
+
+- **核对方案**。按下文 Project-Wide Agent Workflow 核对主线后，从
+  [RB17 实施入口](ROUTEBOOK-RB17-START-HERE.md)开始。原文保留了 `RB17.2-DRAFT` 版号，
+  [正式回执](docs/routebook/rb17/RB17-RECEIPTS.md)第 1 节已记录三方对
+  [同一份清单](docs/routebook/rb17/RB17-MANIFEST.md)的同意。签认仅批准方案文本，
+  开工、设备操作、提交、推送和发布仍按各自授权执行。
+- **主 Agent** 只从 [RB17 实施看板](docs/routebook/rb17/RB17-BOARD.md)的 88 项任务中
+  按 P7 ID 和依赖派单。实现 Agent 在对应行或关联子卡认领，登记主责、非实现验收人、
+  共同基点、独立 worktree、精确写入范围及证据位置。旧路书方案和看板按
+  [继承表](docs/routebook/rb17/RB17-DIFF-INHERITANCE.md)只读查阅，禁止从旧卡派单。
+- **并行开发**按[实施细则](docs/routebook/rb17/RB17-PLAN.md)第 2、5 节执行。
+  步骤 0 可与 M0 并行。MCU、App/PC 两条线各至多同时实现一包，由第三人串行集成和独立验收。
+  需上板的包在认领前先到[真机与证据台账](docs/routebook/rb17/RB17-HARDWARE-QUEUE-EVIDENCE.md)预留名额。
+- **进度同步**由主 Agent 负责。路书子任务的认领与进度只在 RB17 实施看板维护，
+  阶段里程碑、放行状态和证据位置回填主线[项目总看板](PLAN-OTA-EXEC.md)。
+
 ## Interface Extensions: Preserve The Existing Design
 
 Before adding or extending App, Admin or MCU interfaces, read
@@ -1151,8 +1171,10 @@ Before reporting success:
 凡涉及 bootloader、升级包(.etu)、BLE 帧协议、staging/BCB、SD 升级页、
 firmware CI 或 CF 固件后台的任务,任何 agent 必须遵守:
 
-1. **先读看板与验收合同**:`PLAN-OTA-EXEC.md` 是唯一任务与状态源,按其 §0 规则
-   认领任务卡(状态置"进行中"+认领标识)后才可改代码;不越卡内"范围"改文件。
+1. **先读看板与验收合同**。OTA 任务以 `PLAN-OTA-EXEC.md` 为唯一任务与状态源，按其 §0
+   认领任务卡（状态置“进行中”并登记认领人）后才可改代码，严格限于卡内范围。
+   RB17 任务涉及共享 BLE 帧或其他 OTA 接口时，仍按 P7 ID 派单并遵守本节的 OTA 契约及验收要求。
+   如需另改 OTA 功能，按上述 OTA 认领规则处理。
 2. **契约只读**:`PLAN-OTA.md` 与 `docs/ota-binary-contracts.md` 为冻结契约。
    发现矛盾或不可实现 → 该卡置"阻塞"并在看板 §9 变更登记表登记,然后停止;
    **禁止就地修改契约继续实现**。
