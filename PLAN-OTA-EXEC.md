@@ -1,5 +1,7 @@
 # PLAN-OTA-EXEC.md — OTA 执行看板（全项目唯一状态源）
 
+**路书导航扩展 RB17.2（2026-12-14，正式签认通过，待实施）**：[RB17 实施入口](ROUTEBOOK-RB17-START-HERE.md)及[签认回执](docs/routebook/rb17/RB17-RECEIPTS.md)。用户、`agy-2` 与 `codex-muyuan` 已对同一 `RB17-MANIFEST.md` 原始字节 SHA-256 `4754893fad51c4a85d29cc2e4d0621aecfd6e4d5caeeba6ab9d405216d5b0ba1` 三方同稿 `AGREE`。88 项产品子任务待认领，独立验收 `NOT_RUN`；本条仅发布实施基线，不表示代码、设备验收或产品发布完成。
+
 **后台 App 撤回入口已上线（2026-11-28，APP_CHANNEL_RETRACT_20261128）**：用户要求的 App 发布渠道页与 Stable/Beta 独立目标下拉框已交付，源码 `a239ce9c778f52285cbfbe5760c93529d008dd58` 已推送 main。Android/Windows 只可明确选择当前平台的可用旧版本，不影响已安装客户端；原确认、权限、CSRF 与修订冲突保护保留。47 项本地针对性检查通过，CI `46127380303` 的 357 项浏览器、629 项 Worker、三端类型检查及既有契约全部通过。Admin-only 部署 `46128232112` 成功，规范部署 `211f6f18-bd55-438b-8c4d-fea130413512` 与源码已回读，Worker/Public 及运行配置不变。未执行真实撤回、渠道发布、差分、App/固件构建或设备操作。既有 SSO 已过期，登录后的界面/字节核验仍为 NOT_RUN，不能冒充独立验收。详见[App 入口交付记录](CLOUDFLARE-DEPLOYMENT.md#current-state-app-channel-retraction-deployed-2026-11-28)。
 
 **后台退回版本选择已上线（2026-11-28，ADMIN_RETRACT_TARGET_20261128）**：用户授权的源码 `23a8bfd6c06ed752b773adf69380d755b181ad2f` 已推送 main。发布渠道内 Stable/Beta 各自使用独立下拉框明确选择退回版本，不再依赖版本列表。CI `46122643183` 的 331 项浏览器、629 项 Worker、三端类型检查及既有契约通过；Admin-only 部署 `46123516503` 成功，规范部署 `732e1bad-c3a3-40c5-8ff9-f99924d2cb48` 和源码已回读，Worker/Public 与运行配置未变。没有操作实际发布渠道、差分或设备，也未改 App/固件。现有后台 SSO 在今天 10:43:53 过期，受保护页面返回 302，真实登录后的界面/字节核验未完成，不冒充独立验收。详见[交付与核验限制](CLOUDFLARE-DEPLOYMENT.md#current-state-channel-retraction-selector-deployed-2026-11-28)。

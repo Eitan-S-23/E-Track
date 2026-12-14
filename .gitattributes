@@ -289,3 +289,5 @@
 /tests/ota/test_p2_6_stack_closure.py -text
 /tests/ota/test_p2_6_symbols.py -text
 /tests/ota/test_sdio_recovery_bounded.py -text
+/ROUTEBOOK-RB17-START-HERE.md -text
+/docs/routebook/rb17/** -text

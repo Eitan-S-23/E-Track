@@ -1,5 +1,15 @@
 # Shared Agent Records
 
+Routebook RB17.2 (2026-12-14, SIGNED / IMPLEMENTATION_READY): the user, `agy-2`
+and `codex-muyuan` approved the same `RB17-MANIFEST.md` raw-byte SHA-256
+`4754893fad51c4a85d29cc2e4d0621aecfd6e4d5caeeba6ab9d405216d5b0ba1` (3/3
+AGREE). The [implementation entry](../../ROUTEBOOK-RB17-START-HERE.md), static
+contracts, acceptance matrix, 88-item board and sign-off receipts are published
+as the RB17.2 baseline. All product tasks remain unclaimed and independent
+acceptance is `NOT_RUN`; no code, device acceptance or product release is
+claimed. Implementation agents should claim directly from the board and record
+their worktree, exact write set and evidence anchors.
+
 App channel retraction, 2026-11-28: APP_CHANNEL_RETRACT_20261128,
 MAIN_DELIVERED / ADMIN_DEPLOYED / AUTHENTICATED_UI_NOT_RUN, Codex root.
 Source `a239ce9c778f52285cbfbe5760c93529d008dd58` adds a visible App Channels
