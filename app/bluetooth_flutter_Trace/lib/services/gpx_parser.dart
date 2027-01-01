@@ -284,14 +284,26 @@ final class _XmlInput implements Sink<String> {
     }
 
     if (boundary > 0) {
-      final complete = data.substring(0, boundary);
-      if (_pending.isEmpty) {
-        _events(complete);
-      } else {
-        _pending.write(complete);
-        final input = _pending.toString();
+      var input = data.substring(0, boundary);
+      if (_pending.isNotEmpty) {
+        _pending.write(input);
+        input = _pending.toString();
         _pending.clear();
+      }
+
+      if (_textBrackets == 0) {
         _events(input);
+      } else {
+        // A trailing ] or ]] can still start a forbidden CDATA terminator.
+        // Resolve preceding events before handling the bracket run so the
+        // reader has the correct enclosing element.
+        final start = input.length - _textBrackets;
+        _events(input.substring(0, start));
+        if (_textBrackets > 2) {
+          reader.writeBracketPrefix(input.substring(start, input.length - 2));
+          _textBrackets = 2;
+        }
+        _pending.write(input.substring(input.length - _textBrackets));
       }
     }
 
@@ -754,6 +766,17 @@ final class _Reader {
       throw _unsafeEntity;
     }
     _seenEvent = true;
+  }
+
+  // The lexer retains the last two literal brackets of this run. Preserve
+  // the confirmed prefix in scalar values without repeatedly copying the
+  // whole run. Other elements either ignore text or reject the retained
+  // suffix once the lexer has ruled out a forbidden terminator.
+  void writeBracketPrefix(String prefix) {
+    if (_stack.isEmpty) {
+      throw _badXml;
+    }
+    _stack.last.scalar?.write(prefix);
   }
 
   void _text(String value) {

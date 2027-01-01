@@ -76,7 +76,7 @@ _Json _readFixture(String file, String digest, String format) {
 Uint8List _hexBytes(String value) {
   if (value.length.isOdd ||
       !RegExp(r'^[0-9a-f]+$').hasMatch(value)) {
-    throw FormatException('Invalid A1.2 hex fragment');
+    throw const FormatException('Invalid A1.2 hex fragment');
   }
   final result = Uint8List(value.length ~/ 2);
   for (var i = 0; i < result.length; i++) {
@@ -103,7 +103,7 @@ Uint8List _materialize(
       final spec = part as _Json;
       if (spec.keys.any((key) => !const {'ref', 'hex', 'repeat'}.contains(key)) ||
           spec.containsKey('ref') == spec.containsKey('hex')) {
-        throw FormatException('Invalid A1.2 recipe part');
+        throw const FormatException('Invalid A1.2 recipe part');
       }
       if (spec.containsKey('repeat')) {
         repeat = spec['repeat'] as int;
@@ -124,7 +124,7 @@ Uint8List _materialize(
         repeat > _recipeLimit ||
         unit.isEmpty ||
         unit.length > (_recipeLimit - length) ~/ repeat) {
-      throw FormatException('Invalid or oversized A1.2 expansion');
+      throw const FormatException('Invalid or oversized A1.2 expansion');
     }
     final size = unit.length * repeat;
     units.add((unit, size));
@@ -573,7 +573,7 @@ void main() {
       ids.length != 50 ||
       cases.length != 50 ||
       !ids.containsAll(cases.keys)) {
-    throw FormatException('A1.2 requires 50 unique, matching case IDs');
+    throw const FormatException('A1.2 requires 50 unique, matching case IDs');
   }
 
   group('A1.2 frozen GPX corpus', () {
@@ -803,6 +803,77 @@ void main() {
       });
     }
 
+    test('raw CDATA terminator wins over GPX text rejection at every split',
+        () async {
+      for (final length in const [2, 3, 65]) {
+        final run = ']' * length;
+        final bytes = _bytes('$afterPoint$run>$_tail');
+        final end = afterPoint.length + length;
+
+        await _checkRejected([bytes], 'ERR_BAD_XML');
+        await _checkRejected(_chunks(bytes, 1), 'ERR_BAD_XML');
+
+        for (final cut in [end - 1, end]) {
+          await _checkRejected(
+            [
+              Uint8List.sublistView(bytes, 0, cut),
+              Uint8List.sublistView(bytes, cut),
+            ],
+            'ERR_BAD_XML',
+          );
+        }
+
+        await _checkRejected(
+          [
+            _bytes(afterPoint),
+            _bytes(run.substring(0, length - 1)),
+            _bytes(']'),
+            _bytes('>$_tail'),
+          ],
+          'ERR_BAD_XML',
+        );
+      }
+    });
+
+    test('ordinary brackets still obey GPX container text rules', () async {
+      for (final text in const [']', ']]', ']]]', ']]&gt;']) {
+        final bytes = _bytes('$afterPoint$text$_tail');
+        await _checkRejected([bytes], 'ERR_INVALID_GPX');
+        await _checkRejected(_chunks(bytes, 1), 'ERR_INVALID_GPX');
+      }
+    });
+
+    test('literal brackets, escaped delimiters and CDATA preserve text',
+        () async {
+      const xml = '$_root$_track<trkpt lat="1" lon="2">'
+          '<name>]>|]]x|]]]y|]]&gt;|]&#93;>|]]<![CDATA[>a]]b]]>|]]</name>'
+          '<cmt>]</cmt></trkpt>$_tail';
+
+      for (final width in [utf8.encode(xml).length, 1, 2, 3]) {
+        final document = await _parseSmall(xml, width: width);
+        final point = document.trackPoints.single;
+        expect(point.name, ']>|]]x|]]]y|]]>|]]>|]]>a]]b|]]');
+        expect(point.comment, ']');
+      }
+    });
+
+    test('long bracket runs preserve every scalar character across slices',
+        () async {
+      final run = ']' * 65539;
+      const prefix = '$_root$_track<trkpt lat="1" lon="2"><name>';
+      const suffix = '</name></trkpt>$_tail';
+      final xml = '$prefix$run$suffix';
+
+      for (final width in [xml.length, 127, 32768]) {
+        final document = await _parseSmall(xml, width: width);
+        expect(document.trackPoints.single.name, run);
+      }
+
+      final invalidBytes = _bytes('$prefix$run>$suffix');
+      await _checkRejected([invalidBytes], 'ERR_BAD_XML');
+      await _checkRejected(_chunks(invalidBytes, 127), 'ERR_BAD_XML');
+    });
+
     final invalid = <String, (String, String)>{
       'unsupported declaration encoding': (
         '<?xml version="1.0" encoding="UTF-16"?>$_simple',
@@ -1018,7 +1089,7 @@ void main() {
 
   group('GpxAdmission lifecycle', () {
     test('factory produces independent single-use admissions', () async {
-      final GpxAdmissionFactory create = GpxParser.new;
+      const GpxAdmissionFactory create = GpxParser.new;
       final first = create();
       final second = create();
       expect(identical(first, second), isFalse);
