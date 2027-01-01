@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -147,6 +148,10 @@ void main() {
         },
       ),
     );
+    final opened = db;
+    addTearDown(() async {
+      if (opened.isOpen) await opened.close();
+    });
 
     store = await GpxOriginalStore.open(
       database: db,
@@ -173,6 +178,14 @@ void main() {
 
   File formal(String sha) => File(p.join(root.path, 'blobs', '$sha.gpx'));
 
+  File stageOf(String id) =>
+      File(p.join(root.path, '.staging', '$id.tmp'));
+
+  Future<void> restart() async {
+    await db.close();
+    await reopen();
+  }
+
   Future<List<FileSystemEntity>> isolated() =>
       Directory(p.join(root.path, '.quarantine')).list().toList();
 
@@ -182,20 +195,99 @@ void main() {
       throw StateError('Run tests from the Flutter package root');
     }
 
-    final parent = Directory(p.join(project.path, '.gpx-store-tests'));
+    await GpxFiles.requireDirectory(project);
+    final parent = Directory(p.join(project.path, 'build'));
     await parent.create();
     await GpxFiles.requireDirectory(parent);
-    fixture = await parent.createTemp('b11-');
+    final owned = await parent.createTemp('gpx-b11-');
+    await GpxFiles.requireDirectory(owned);
+    fixture = owned;
+    addTearDown(() async {
+      await GpxFiles.requireDirectory(parent);
+      await GpxFiles.requireDirectory(owned);
+      if (!p.equals(owned.parent.path, parent.path) ||
+          !p.basename(owned.path).startsWith('gpx-b11-') ||
+          !p.isWithin(project.path, owned.path)) {
+        throw StateError('Unexpected GPX fixture location');
+      }
+      await owned.delete(recursive: true);
+    });
     root = Directory(p.join(fixture.path, 'originals'));
     persistence = _Persistence();
     admission = () => _Admission();
     await reopen();
   });
 
-  tearDown(() async {
-    if (db.isOpen) await db.close();
-    // The harness retains the project-local fixture for inspection.
-    // No system temporary directory or user data is used.
+  test('one persistent writer consumes input across independent connections',
+      () async {
+    final id = await store.begin(share());
+    final firstStore = store;
+    await reopen();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    var subscriptions = 0;
+
+    Stream<List<int>> active() async* {
+      subscriptions++;
+      entered.complete();
+      await release.future;
+      yield first;
+    }
+
+    Stream<List<int>> duplicate() async* {
+      subscriptions++;
+      yield second;
+    }
+
+    final writing = firstStore.receive(id, active());
+    await entered.future;
+    try {
+      await expectLater(
+        store.receive(id, duplicate()),
+        throwsA(isA<GpxPending>()),
+      );
+      expect(subscriptions, 1);
+    } finally {
+      release.complete();
+    }
+    final original = await writing;
+    expect(await stageOf(id).exists(), isFalse);
+
+    final late = await store.receive(id, duplicate());
+    expect(late.sourceKey, original.sourceKey);
+    expect(subscriptions, 1);
+    expect(await stageOf(id).exists(), isFalse);
+    await restart();
+    expect((await store.receive(id, duplicate())).sourceKey, original.sourceKey);
+    expect(subscriptions, 1);
+    expect(await store.exportBytes(original.sourceKey), orderedEquals(first));
+    await expectCounts(1, 1);
+  });
+
+  test('a durable interrupted writer cannot consume a new stream',
+      () async {
+    final id = await store.begin(share());
+    await db.insert('gpx_stage_claims', {
+      'opId': id,
+      'token': '0123456789abcdef0123456789abcdef',
+      'state': 'WRITING',
+    });
+    await restart();
+    var consumed = false;
+    Stream<List<int>> retry() async* {
+      consumed = true;
+      yield first;
+    }
+
+    await expectLater(
+      store.receive(id, retry()),
+      throwsA(isA<GpxPending>()),
+    );
+    expect(consumed, isFalse);
+    expect(await stageOf(id).exists(), isFalse);
+    expect((await store.reconcile())[id], isA<GpxPending>());
+    expect((await store.operation(id)).phase, 'STAGING');
+    await expectCounts(0, 0);
   });
 
   test('C-01 shares physical original and preserves independent sources',
@@ -361,6 +453,16 @@ void main() {
     expect(operation.phase, 'REJECTED');
     expect(operation.reason, 'ERR_FILE_TOO_LARGE');
     expect(operation.blobSha256, isNull);
+    expect(await stageOf(id).exists(), isFalse);
+    await expectLater(
+      store.replay(id),
+      throwsA(isA<GpxRejected>().having(
+        (error) => error.code,
+        'code',
+        'ERR_FILE_TOO_LARGE',
+      )),
+    );
+    expect(await store.reconcile(), isEmpty);
     await expectCounts(1, 1);
     expect(await store.exportBytes(accepted.sourceKey), orderedEquals(data));
   }, timeout: const Timeout(Duration(minutes: 2)));
@@ -410,6 +512,8 @@ void main() {
       expect(op.phase, 'REJECTED');
       expect(op.reason, pair.key);
       await expectLater(store.replay(id), throwsA(isA<GpxRejected>()));
+      expect(await stageOf(id).exists(), isFalse);
+      expect(await store.cleanCommittedStage(id), isFalse);
       await expectCounts(0, 0);
       expect(
         await Directory(p.join(root.path, 'blobs')).list().toList(),
@@ -445,7 +549,15 @@ void main() {
     await db.close();
     await reopen();
     expect((await store.operation(id)).phase, 'ABORTED');
-    await expectLater(store.replay(id), throwsA(isA<GpxPending>()));
+    expect(await stageOf(id).exists(), isFalse);
+    await expectLater(
+      store.replay(id),
+      throwsA(isA<GpxPending>().having(
+        (error) => error.reason,
+        'reason',
+        'ERR_INTAKE_INCOMPLETE',
+      )),
+    );
     await expectCounts(0, 0);
   });
 
@@ -464,6 +576,14 @@ void main() {
     );
     expect(await unfinished.length(), 10);
     expect((await store.operation(id)).phase, 'STAGING');
+    expect(await store.cleanCommittedStage(id), isFalse);
+    expect(await store.unclaimedPaths(), contains(unfinished.path));
+    await restart();
+    await expectLater(
+      store.receive(id, chunks(first)),
+      throwsA(isA<GpxPending>()),
+    );
+    expect(await unfinished.readAsBytes(), orderedEquals(first.sublist(0, 10)));
     await expectCounts(0, 0);
   });
 
@@ -543,6 +663,21 @@ void main() {
     await expectCounts(0, 0);
     expect(await File(p.join(root.path, '.staging', '$id.tmp')).exists(),
         isTrue);
+    await db.execute('DROP TRIGGER reject_gpx_binding');
+    await restart();
+    var consumed = false;
+    Stream<List<int>> retry() async* {
+      consumed = true;
+      yield second;
+    }
+
+    await expectLater(
+      store.receive(id, retry()),
+      throwsA(isA<GpxPending>()),
+    );
+    expect(consumed, isFalse);
+    expect(await stageOf(id).readAsBytes(), orderedEquals(first));
+    expect((await store.operation(id)).phase, 'STAGING');
   });
 
   test('C-15 missing directory proof is never accepted as success', () async {
@@ -693,6 +828,212 @@ void main() {
     await expectCounts(1, 2);
   });
 
+  test('NEW and REPLACE never clean a recreated staging path', () async {
+    final newId = await store.begin(local());
+    final original = await store.receive(newId, chunks(first));
+    final recreated = stageOf(newId);
+    await recreated.writeAsBytes(first);
+    expect(await store.cleanCommittedStage(newId), isFalse);
+
+    await formal(original.blobSha256).writeAsBytes(second);
+    final replacementId = await store.begin(share());
+    await store.receive(replacementId, chunks(first));
+    final other = stageOf(replacementId);
+    await other.writeAsBytes(first);
+
+    await restart();
+    expect(await store.cleanCommittedStage(newId), isFalse);
+    expect(await store.cleanCommittedStage(replacementId), isFalse);
+    expect(await store.reconcile(), isEmpty);
+    expect(await recreated.readAsBytes(), orderedEquals(first));
+    expect(await other.readAsBytes(), orderedEquals(first));
+    expect(await store.unclaimedPaths(), containsAll([recreated.path, other.path]));
+    final damaged = (await isolated()).single as File;
+    expect(await damaged.readAsBytes(), orderedEquals(second));
+    expect(await store.exportBytes(original.sourceKey), orderedEquals(first));
+  });
+
+  test('REUSE refuses a different object with identical content', () async {
+    final original = await ingest(local(), first);
+    final id = await store.begin(share());
+    await store.receive(id, chunks(first));
+    final stage = stageOf(id);
+    await stage.delete();
+    await stage.writeAsBytes(first);
+    await restart();
+
+    expect(await store.cleanCommittedStage(id), isFalse);
+    expect((await store.reconcile())[id], isA<GpxPending>());
+    expect(await stage.readAsBytes(), orderedEquals(first));
+    expect(await store.unclaimedPaths(), contains(stage.path));
+    expect(await store.exportBytes(original.sourceKey), orderedEquals(first));
+  });
+
+  test('completed REUSE cleanup cannot delete a later staging object',
+      () async {
+    await ingest(local(), first);
+    final id = await store.begin(share());
+    await store.receive(id, chunks(first));
+    expect(await store.cleanCommittedStage(id), isTrue);
+    final stage = stageOf(id);
+    await stage.writeAsBytes(first);
+    await restart();
+    expect(await store.cleanCommittedStage(id), isFalse);
+    expect(await store.reconcile(), isEmpty);
+    expect(await stage.readAsBytes(), orderedEquals(first));
+    expect(await store.unclaimedPaths(), contains(stage.path));
+  });
+
+  test('interrupted cleanup retries only the absent-path barrier', () async {
+    final original = await ingest(local(), first);
+    final id = await store.begin(share());
+    await store.receive(id, chunks(first));
+    persistence.failDirectory = true;
+    await expectLater(
+      store.cleanCommittedStage(id),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(await stageOf(id).exists(), isFalse);
+    persistence.failDirectory = false;
+    await restart();
+    expect((await store.reconcile())[id], isTrue);
+    expect(await store.reconcile(), isEmpty);
+    expect(await store.exportBytes(original.sourceKey), orderedEquals(first));
+  });
+
+  test('failed cleanup barrier cannot authorize deletion after recreation',
+      () async {
+    await ingest(local(), first);
+    final id = await store.begin(share());
+    await store.receive(id, chunks(first));
+    persistence.failDirectory = true;
+    await expectLater(
+      store.cleanCommittedStage(id),
+      throwsA(isA<FileSystemException>()),
+    );
+    final stage = stageOf(id);
+    await stage.writeAsBytes(first);
+    persistence.failDirectory = false;
+    await restart();
+    expect((await store.reconcile())[id], isA<GpxPending>());
+    expect(await store.cleanCommittedStage(id), isFalse);
+    expect(await stage.readAsBytes(), orderedEquals(first));
+  });
+
+  test('rejection survives failed cleanup and preserves foreign stage',
+      () async {
+    final original = await ingest(local(), first);
+    admission = () => _Admission(reject: 'ERR_BAD_XML');
+    persistence.failDirectory = true;
+    final id = await store.begin(share());
+    final rejected = throwsA(isA<GpxRejected>().having(
+      (error) => error.code,
+      'code',
+      'ERR_BAD_XML',
+    ));
+    await expectLater(store.receive(id, chunks(first)), rejected);
+    expect(await stageOf(id).exists(), isFalse);
+    await stageOf(id).writeAsBytes(first);
+    persistence.failDirectory = false;
+    await restart();
+
+    await expectLater(store.replay(id), rejected);
+    expect((await store.reconcile())[id], isA<GpxPending>());
+    expect(await stageOf(id).readAsBytes(), orderedEquals(first));
+    expect(await store.exportBytes(original.sourceKey), orderedEquals(first));
+    await expectCounts(1, 1);
+  });
+
+  test('failed REUSE leaves the prior verified source exportable', () async {
+    final original = await ingest(local(), first);
+    final id = await store.begin(share());
+    persistence.failDirectory = true;
+    await expectLater(
+      store.receive(id, chunks(first)),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect((await store.operation(id)).phase, 'PUBLISHING');
+    expect(await stageOf(id).exists(), isTrue);
+    expect(await store.cleanCommittedStage(id), isFalse);
+    expect(await store.exportBytes(original.sourceKey), orderedEquals(first));
+    await expectCounts(1, 1);
+
+    persistence.failDirectory = false;
+    await restart();
+    final recovered = await store.replay(id);
+    expect(await store.exportBytes(recovered.sourceKey), orderedEquals(first));
+    expect((await store.reconcile())[id], isTrue);
+    expect(await store.reconcile(), isEmpty);
+    await expectCounts(1, 2);
+  });
+
+  test('startup skips completed history but replay and export verify bytes',
+      () async {
+    final id = await store.begin(local());
+    final original = await store.receive(id, chunks(first));
+    await formal(original.blobSha256).writeAsBytes(second);
+    await restart();
+    expect(await store.reconcile(), isEmpty);
+    await expectLater(store.replay(id), throwsA(isA<GpxPending>()));
+    await expectLater(store.exportBytes(original.sourceKey), throwsStateError);
+  });
+
+  test('missing, malformed and inconsistent evidence disables export',
+      () async {
+    final id = await store.begin(local());
+    final original = await store.receive(id, chunks(first));
+    final raw = (await db.query('raw_blobs')).single;
+    final encoded = raw['persistenceEvidence'] as String;
+    final evidence = jsonDecode(encoded) as Map<String, dynamic>;
+    final receipts = List<Object?>.from(evidence['receipts'] as List);
+
+    final invalid = <String>[
+      '',
+      '  ',
+      '{',
+      'null',
+      jsonEncode({...evidence}..remove('opId')),
+      jsonEncode({...evidence}..remove('verifiedAtUtcMs')),
+      jsonEncode({...evidence}..remove('receipts')),
+      jsonEncode({...evidence, 'opId': ''}),
+      jsonEncode({...evidence, 'verifiedAtUtcMs': 0}),
+      jsonEncode({...evidence, 'byteLength': original.byteLength + 1}),
+      jsonEncode({...evidence, 'receipts': []}),
+      jsonEncode({...evidence, 'receipts': ['one']}),
+      jsonEncode({
+        ...evidence,
+        'receipts': [...receipts]..[0] = '  ',
+      }),
+      jsonEncode({
+        ...evidence,
+        'receipts': [...receipts]..[1] = null,
+      }),
+      jsonEncode({
+        ...evidence,
+        'receipts': [...receipts]..[2] = 1,
+      }),
+    ];
+
+    for (final value in invalid) {
+      await db.update('raw_blobs', {'persistenceEvidence': value});
+      await db.update('gpx_operations', {'persistenceEvidence': value});
+      await expectLater(store.exportBytes(original.sourceKey), throwsStateError);
+      await expectLater(store.replay(id), throwsStateError);
+    }
+
+    await db.update('raw_blobs', {'persistenceEvidence': encoded});
+    await expectLater(store.exportBytes(original.sourceKey), throwsStateError);
+    await db.update('gpx_operations', {'persistenceEvidence': encoded});
+    await db.update('raw_blobs', {
+      'verifiedAtUtcMs': (raw['verifiedAtUtcMs'] as int) + 1,
+    });
+    await expectLater(store.exportBytes(original.sourceKey), throwsStateError);
+    await db.update('raw_blobs', {
+      'verifiedAtUtcMs': raw['verifiedAtUtcMs'],
+    });
+    expect(await store.exportBytes(original.sourceKey), orderedEquals(first));
+  });
+
   test('native exclusive move refuses collisions without overwriting',
       () async {
     final native = NativeGpxPersistence();
@@ -714,6 +1055,31 @@ void main() {
     final native = NativeGpxPersistence();
     await expectLater(
       native.syncDirectory(root),
+      throwsA(isA<UnsupportedError>()),
+    );
+  }, skip: !Platform.isWindows);
+
+  test('Windows native regular file flush and same-volume exclusive move',
+      () async {
+    final native = NativeGpxPersistence();
+    final from = File(p.join(fixture.path, 'windows-stage'));
+    final to = File(p.join(fixture.path, 'windows-final'));
+    await from.writeAsBytes(first, flush: true);
+    expect(await native.syncFile(from), startsWith('FlushFileBuffers:'));
+    expect(await native.moveExclusive(from, to), startsWith('MoveFileExW:'));
+    expect(await from.exists(), isFalse);
+    expect(await native.syncFile(to), startsWith('FlushFileBuffers:'));
+    expect(await to.readAsBytes(), orderedEquals(first));
+
+    await from.writeAsBytes(second);
+    await expectLater(
+      native.moveExclusive(from, to),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(await from.readAsBytes(), orderedEquals(second));
+    expect(await to.readAsBytes(), orderedEquals(first));
+    await expectLater(
+      native.syncDirectory(fixture),
       throwsA(isA<UnsupportedError>()),
     );
   }, skip: !Platform.isWindows);

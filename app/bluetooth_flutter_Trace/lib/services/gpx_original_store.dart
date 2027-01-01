@@ -219,6 +219,24 @@ class GpxOriginalStore {
         CREATE UNIQUE INDEX IF NOT EXISTS gpx_one_publisher
         ON gpx_operations(blobSha256) WHERE phase = 'PUBLISHING'
       ''');
+
+      // A claim is never reassigned, even if a crash left no staging file.
+      // Existing operations without a claim acquire no cleanup authority.
+      await tx.execute('''
+        CREATE TABLE IF NOT EXISTS gpx_stage_claims(
+          opId TEXT PRIMARY KEY NOT NULL REFERENCES gpx_operations(opId),
+          token TEXT NOT NULL UNIQUE,
+          state TEXT NOT NULL CHECK(state IN (
+            'WRITING','BOUND','CLEAN','DONE','REVIEW'
+          )),
+          partialLength INTEGER,
+          partialSha TEXT
+        )
+      ''');
+      await tx.execute('''
+        CREATE INDEX IF NOT EXISTS gpx_pending_cleanup
+        ON gpx_stage_claims(state) WHERE state = 'CLEAN'
+      ''');
     }, exclusive: true);
 
     return GpxOriginalStore._(database, files, admission);
@@ -302,23 +320,64 @@ class GpxOriginalStore {
     }
   }
 
-  /// Receives the stream once. Existing partial staging files are never
-  /// overwritten or accepted as complete after an interrupted intake.
-  Future<GpxOriginal> receive(String id, Stream<List<int>> input) async {
-    final row = await _operation(_db, id);
-    if (row['phase'] != 'STAGING') {
-      return replay(id);
-    }
+  Future<_Row?> _stageClaim(DatabaseExecutor tx, String id) async {
+    final rows = await tx.query(
+      'gpx_stage_claims',
+      where: 'opId = ?',
+      whereArgs: [id],
+    );
+    return rows.isEmpty ? null : rows.single;
+  }
 
-    if (row['stagePath'] != _files.stagePath(id)) {
-      throw StateError('Invalid staging path');
+  Future<void> _finishWriter(
+    DatabaseExecutor tx,
+    String id,
+    String token,
+    String state, {
+    _Fingerprint? partial,
+  }) async {
+    final changed = await tx.update(
+      'gpx_stage_claims',
+      {
+        'state': state,
+        'partialLength': partial?.length,
+        'partialSha': partial?.sha,
+      },
+      where: "opId = ? AND token = ? AND state = 'WRITING'",
+      whereArgs: [id, token],
+    );
+    if (changed != 1) {
+      throw GpxPending(id, 'Intake writer identity changed');
     }
+  }
+
+  /// Claim before creating a file or subscribing to the input stream.
+  /// A stale callback cannot recreate a consumed staging path.
+  Future<GpxOriginal> receive(String id, Stream<List<int>> input) async {
+    final token = _newId();
+    final row = await _db.transaction<_Row?>((tx) async {
+      final current = await _operation(tx, id);
+      if (current['phase'] != 'STAGING') return null;
+      if (current['stagePath'] != _files.stagePath(id)) {
+        throw StateError('Invalid staging path');
+      }
+      if (await _stageClaim(tx, id) != null) {
+        throw GpxPending(id, 'Writer active or interrupted');
+      }
+      await tx.insert('gpx_stage_claims', {
+        'opId': id,
+        'token': token,
+        'state': 'WRITING',
+      });
+      return current;
+    }, exclusive: true);
+    if (row == null) return replay(id);
 
     await _files.checkParents();
     final stage = _files.stage(id);
+    final witness = _files.witness(id, token);
 
-    // File.create(exclusive:true) is also the duplicate callback guard.
-    // A second callback must not abort the active writer.
+    // Exclusive creation also protects pre-existing unbound files.
     try {
       await stage.create(exclusive: true);
     } on FileSystemException {
@@ -329,21 +388,31 @@ class GpxOriginalStore {
       if (type != FileSystemEntityType.notFound) {
         throw GpxPending(id, 'Existing or active staging file');
       }
-      await _transition(_db, id, 'STAGING', 'ABORTED', {
-        'reason': 'ERR_STAGE_CREATE',
-      });
+      await _db.transaction((tx) async {
+        await _finishWriter(tx, id, token, 'REVIEW');
+        await _transition(tx, id, 'STAGING', 'ABORTED', {
+          'reason': 'ERR_STAGE_CREATE',
+        });
+      }, exclusive: true);
       rethrow;
     }
 
     late final _Fingerprint captured;
+    final digest = _DigestSink();
+    final hash = sha256.startChunkedConversion(digest);
+    var length = 0;
+    var pinned = false;
+    var closed = false;
+    var flushed = false;
     try {
       await GpxFiles.requireFile(stage);
+      pinned = NativeGpxPersistence.pinStage(stage, witness);
+      if (pinned && !GpxFiles.sameRegularFile(stage, witness)) {
+        throw GpxPending(id, 'Staging identity changed');
+      }
       final output = await stage.open(mode: FileMode.writeOnlyAppend);
       try {
         final validator = _admission();
-        final digest = _DigestSink();
-        final hash = sha256.startChunkedConversion(digest);
-        var length = 0;
 
         await for (final incoming in input) {
           if (incoming.length > gpxMaxBytes - length) {
@@ -354,8 +423,8 @@ class GpxOriginalStore {
           // Retain a private snapshot even if the producer recycles buffers.
           final chunk = Uint8List.fromList(incoming);
           validator.add(UnmodifiableListView<int>(chunk));
-          hash.add(chunk);
           await output.writeFrom(chunk);
+          hash.add(chunk);
           length += chunk.length;
         }
 
@@ -365,19 +434,62 @@ class GpxOriginalStore {
         }
         (await validator.finish()).check();
         await output.flush();
+        flushed = true;
         captured = _Fingerprint(length, digest.result!.toString());
       } finally {
-        await output.close();
+        try {
+          await output.close();
+          closed = true;
+        } catch (_) {
+          // Preserve an earlier admission or input error.
+          if (flushed) rethrow;
+        }
       }
-    } on GpxRejected catch (error) {
-      await _transition(_db, id, 'STAGING', 'REJECTED', {
-        'reason': error.code,
-      });
-      rethrow;
-    } catch (_) {
-      await _transition(_db, id, 'STAGING', 'ABORTED', {
-        'reason': 'ERR_INTAKE_INCOMPLETE',
-      });
+      if (pinned && !GpxFiles.sameRegularFile(stage, witness)) {
+        throw GpxPending(id, 'Staging identity changed after intake');
+      }
+    } catch (error) {
+      final rejected = error is GpxRejected;
+      final eligible = pinned && closed;
+      if (digest.result == null) hash.close();
+      final partial = eligible
+          ? _Fingerprint(length, digest.result!.toString())
+          : null;
+
+      await _db.transaction((tx) async {
+        final current = await _operation(tx, id);
+        if (current['stagePath'] != _files.stagePath(id) ||
+            current['originMeta'] != row['originMeta'] ||
+            current['deliveryId'] != row['deliveryId']) {
+          throw GpxPending(id, 'Intake identity changed');
+        }
+        await _finishWriter(
+          tx,
+          id,
+          token,
+          eligible ? 'CLEAN' : 'REVIEW',
+          partial: partial,
+        );
+        await _transition(
+          tx,
+          id,
+          'STAGING',
+          rejected ? 'REJECTED' : 'ABORTED',
+          {
+            'reason': error is GpxRejected
+                ? error.code
+                : 'ERR_INTAKE_INCOMPLETE',
+          },
+        );
+      }, exclusive: true);
+
+      if (eligible) {
+        try {
+          await _cleanStage(id, committedOnly: false);
+        } catch (_) {
+          // The durable cleanup intent survives. Preserve the intake error.
+        }
+      }
       rethrow;
     }
 
@@ -390,6 +502,7 @@ class GpxOriginalStore {
           current['deliveryId'] != row['deliveryId']) {
         throw StateError('Intake identity changed');
       }
+      await _finishWriter(tx, id, token, pinned ? 'BOUND' : 'REVIEW');
       await _transition(tx, id, 'STAGING', 'BOUND', {
         'byteLength': captured.length,
         'blobSha256': captured.sha,
@@ -557,7 +670,10 @@ class GpxOriginalStore {
     }
   }
 
-  Future<List<String>> _publishFiles(_Binding binding) async {
+  Future<List<String>> _publishFiles(
+    _Binding binding,
+    _Row? claim,
+  ) async {
     final id = binding.opId;
     final stage = _files.stage(id);
     final formal = _files.blob(binding.sha);
@@ -579,6 +695,15 @@ class GpxOriginalStore {
       isolated.path,
       followLinks: false,
     );
+
+    final witness = claim != null && claim['state'] == 'BOUND'
+        ? _files.witness(id, claim['token'] as String)
+        : null;
+    if (witness != null &&
+        stageType == FileSystemEntityType.file &&
+        !GpxFiles.sameRegularFile(stage, witness)) {
+      throw GpxPending(id, 'Staging object no longer belongs to intake');
+    }
 
     if (mode == 'REUSE') {
       if (isolatedType != FileSystemEntityType.notFound ||
@@ -644,6 +769,10 @@ class GpxOriginalStore {
 
         // Recheck the exact staged replacement after any isolation.
         await _verify(stage, binding);
+        if (witness != null &&
+            !GpxFiles.sameRegularFile(stage, witness)) {
+          throw GpxPending(id, 'Staging object changed before move');
+        }
         receipts.add(_receipt(
           await _files.persistence.moveExclusive(stage, formal),
         ));
@@ -656,6 +785,19 @@ class GpxOriginalStore {
 
       if (mode == 'REPLACE') {
         await _confirmPrevious(isolated, binding);
+      }
+
+      // NEW and REPLACE consumed the stage. Release only its private
+      // witness, never a file found later at the original staging path.
+      if (witness != null &&
+          FileSystemEntity.typeSync(witness.path, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+        await GpxFiles.requireFile(formal);
+        await GpxFiles.requireFile(witness);
+        if (!GpxFiles.sameRegularFile(formal, witness)) {
+          throw GpxPending(id, 'Published object lost its staging identity');
+        }
+        witness.deleteSync();
       }
     } else {
       throw GpxPending(id, 'Invalid publication mode');
@@ -682,7 +824,8 @@ class GpxOriginalStore {
       }
 
       final binding = _Binding(row, _files);
-      final receipts = await _publishFiles(binding);
+      final claim = await _stageClaim(tx, id);
+      final receipts = await _publishFiles(binding, claim);
       final now = _now;
       final evidence = jsonEncode({
         'opId': id,
@@ -759,6 +902,18 @@ class GpxOriginalStore {
         'persistenceEvidence': evidence,
       });
 
+      if (claim != null && claim['state'] == 'BOUND') {
+        final changed = await tx.update(
+          'gpx_stage_claims',
+          {'state': row['publishMode'] == 'REUSE' ? 'CLEAN' : 'DONE'},
+          where: "opId = ? AND token = ? AND state = 'BOUND'",
+          whereArgs: [id, claim['token']],
+        );
+        if (changed != 1) {
+          throw GpxPending(id, 'Staging claim changed before commit');
+        }
+      }
+
       return _source(tx, binding.key);
     }, exclusive: true);
   }
@@ -773,9 +928,76 @@ class GpxOriginalStore {
         intakeChannel: row['intakeChannel'] as String,
       );
 
+  static Map<String, dynamic> _evidence(
+    Object? encoded,
+    String sha,
+    int length,
+  ) {
+    if (encoded is! String || encoded.trim().isEmpty) {
+      throw StateError('Missing GPX persistence evidence');
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(encoded);
+    } on FormatException {
+      throw StateError('Malformed GPX persistence evidence');
+    }
+    if (decoded is! Map<String, dynamic>) {
+      throw StateError('Invalid GPX persistence evidence');
+    }
+    final id = decoded['opId'];
+    final verified = decoded['verifiedAtUtcMs'];
+    final receipts = decoded['receipts'];
+    if (id is! String ||
+        !RegExp(r'^[0-9a-f]{32}$').hasMatch(id) ||
+        id.length != 32 ||
+        verified is! int ||
+        verified <= 0 ||
+        decoded['sha256'] != sha ||
+        decoded['byteLength'] is! int ||
+        decoded['byteLength'] != length ||
+        receipts is! List ||
+        receipts.length < 7 ||
+        receipts.any((item) => item is! String || item.trim().isEmpty)) {
+      throw StateError('Incomplete GPX persistence evidence');
+    }
+    return decoded;
+  }
+
+  static void _checkReceiptSequence(
+    _Row operation,
+    Map<String, dynamic> evidence,
+  ) {
+    final receipts = evidence['receipts'] as List;
+    final id = operation['opId'];
+    final sha = operation['blobSha256'];
+    final reopened = 'PUBLICATION_REOPENED:$id';
+    final isolated = 'ISOLATION_REOPENED:$id';
+    final mode = operation['publishMode'];
+    final valid = switch (mode) {
+      'REUSE' => receipts.length == 7 && receipts.first == 'REUSE:$sha',
+      'NEW' => receipts.length == 13 ||
+          (receipts.length == 7 && receipts.first == reopened),
+      'REPLACE' => receipts.length == 19 ||
+          (receipts.length == 14 && receipts.first == isolated) ||
+          (receipts.length == 8 &&
+              receipts.first == isolated &&
+              receipts[1] == reopened),
+      _ => false,
+    };
+    if (!valid ||
+        operation['phase'] != 'COMMITTED' ||
+        evidence['opId'] != id ||
+        evidence['sha256'] != sha ||
+        evidence['byteLength'] != operation['byteLength']) {
+      throw StateError('Inconsistent GPX publication receipts');
+    }
+  }
+
   Future<GpxOriginal> _source(DatabaseExecutor tx, String key) async {
     final rows = await tx.rawQuery('''
-      SELECT s.*, b.byteLength, b.storageRelPath, b.persistenceEvidence
+      SELECT s.*, b.byteLength, b.storageRelPath, b.persistenceEvidence,
+             b.verifiedAtUtcMs
       FROM data_sources s
       JOIN raw_blobs b ON b.blobSha256 = s.blobSha256
       WHERE s.sourceKey = ? AND b.mediaKind = 'gpx'
@@ -788,23 +1010,34 @@ class GpxOriginalStore {
     final row = rows.single;
     final sha = row['blobSha256'] as String;
     final length = row['byteLength'] as int;
-    final evidence = jsonDecode(row['persistenceEvidence'] as String);
+    final evidence = _evidence(row['persistenceEvidence'], sha, length);
     if (row['storageRelPath'] != _files.blobPath(sha) ||
         length <= 0 ||
         length > gpxMaxBytes ||
         GpxOrigin.sourceKey(row['originMeta'] as String, sha) != key ||
-        evidence is! Map ||
-        evidence['sha256'] != sha ||
-        evidence['byteLength'] != length ||
-        evidence['receipts'] is! List ||
-        (evidence['receipts'] as List).isEmpty) {
+        row['verifiedAtUtcMs'] is! int ||
+        evidence['verifiedAtUtcMs'] != row['verifiedAtUtcMs']) {
       throw StateError('Incomplete GPX original evidence');
     }
+
+    // The latest successful verification may belong to a different source
+    // sharing this blob. Check its original transaction evidence as well.
+    final owner = await _operation(tx, evidence['opId'] as String);
+    final binding = _Binding(owner, _files);
+    if (binding.sha != sha ||
+        binding.length != length ||
+        owner['persistenceEvidence'] != row['persistenceEvidence']) {
+      throw StateError('GPX evidence does not match its operation');
+    }
+    _checkReceiptSequence(owner, evidence);
 
     final publishing = await tx.query(
       'gpx_operations',
       columns: ['opId'],
-      where: "blobSha256 = ? AND phase = 'PUBLISHING'",
+      // REUSE never replaces the original. A failed additional source
+      // must leave the previously verified snapshot available for export.
+      where: "blobSha256 = ? AND phase = 'PUBLISHING' "
+          "AND (publishMode IS NULL OR publishMode <> 'REUSE')",
       whereArgs: [sha],
       limit: 1,
     );
@@ -821,9 +1054,14 @@ class GpxOriginalStore {
   Future<GpxOriginal> _committed(DatabaseExecutor tx, _Row row) async {
     final binding = _Binding(row, _files);
     final original = await _source(tx, binding.key);
+    final evidence = _evidence(
+      row['persistenceEvidence'],
+      binding.sha,
+      binding.length,
+    );
+    _checkReceiptSequence(row, evidence);
     if (original.blobSha256 != binding.sha ||
-        original.byteLength != binding.length ||
-        row['persistenceEvidence'] == null) {
+        original.byteLength != binding.length) {
       throw StateError('Committed operation identity mismatch');
     }
     await _files.checkParents();
@@ -864,26 +1102,38 @@ class GpxOriginalStore {
     }
   }
 
-  /// Retry complete bindings first. Incomplete copies remain visible for
-  /// intake reconciliation. One damaged operation cannot suppress the rest.
+  /// Returns only attempted work. A successful cleanup yields true.
+  /// A recovered publication yields its GpxOriginal. Unresolved operations
+  /// yield their error. Historical commits are verified on replay or export.
   Future<Map<String, Object>> reconcile() async {
     await _files.checkParents();
     final rows = await _db.rawQuery('''
-      SELECT opId, phase FROM gpx_operations
-      WHERE phase IN ('STAGING','BOUND','PUBLISHING','COMMITTED')
-      ORDER BY CASE phase
+      SELECT o.opId, o.phase, c.state AS claimState
+      FROM gpx_operations o
+      LEFT JOIN gpx_stage_claims c ON c.opId = o.opId
+      WHERE o.phase IN ('STAGING','BOUND','PUBLISHING')
+         OR (o.phase IN ('COMMITTED','REJECTED','ABORTED')
+             AND c.state = 'CLEAN')
+      ORDER BY CASE o.phase
         WHEN 'PUBLISHING' THEN 0
         WHEN 'BOUND' THEN 1
-        WHEN 'COMMITTED' THEN 2
-        ELSE 3 END,
-        createdAtUtcMs, opId
+        WHEN 'STAGING' THEN 3
+        ELSE 2 END,
+        o.createdAtUtcMs, o.opId
     ''');
     final results = <String, Object>{};
 
     for (final row in rows) {
       final id = row['opId'] as String;
       try {
-        results[id] = await replay(id);
+        if (row['claimState'] == 'CLEAN') {
+          final cleaned = await _cleanStage(id, committedOnly: false);
+          results[id] = cleaned
+              ? true
+              : GpxPending(id, 'Staging ownership requires review');
+        } else {
+          results[id] = await replay(id);
+        }
       } catch (error) {
         results[id] = error;
       }
@@ -896,11 +1146,23 @@ class GpxOriginalStore {
   Future<List<String>> unclaimedPaths() async {
     await _files.checkParents();
     final known = <String>{};
-    final operations = await _db.query('gpx_operations');
+    final operations = await _db.rawQuery('''
+      SELECT o.*, c.token AS claimToken, c.state AS claimState
+      FROM gpx_operations o
+      LEFT JOIN gpx_stage_claims c ON c.opId = o.opId
+    ''');
     for (final row in operations) {
       final id = row['opId'] as String;
-      if (row['stagePath'] == _files.stagePath(id)) {
-        known.add(_files.stage(id).path);
+      final token = row['claimToken'];
+      if (row['stagePath'] == _files.stagePath(id) &&
+          token is String &&
+          ['WRITING', 'BOUND', 'CLEAN'].contains(row['claimState'])) {
+        final stage = _files.stage(id);
+        final witness = _files.witness(id, token);
+        if (GpxFiles.sameRegularFile(stage, witness)) {
+          known.add(stage.path);
+          known.add(witness.path);
+        }
       }
       if (row['blobSha256'] != null) {
         final binding = _Binding(row, _files);
@@ -966,34 +1228,90 @@ class GpxOriginalStore {
     }, exclusive: true);
   }
 
-  /// Optional, bounded post-commit cleanup. Never deletes a formal original,
-  /// quarantine file, partially copied input or unbound staging file.
-  /// A failed cleanup can be retried with the same operation ID.
-  Future<bool> cleanCommittedStage(String id) async {
+  /// Only a committed REUSE can retain a stage eligible for this API.
+  /// A repeated call succeeds only while the cleaned path remains absent.
+  Future<bool> cleanCommittedStage(String id) =>
+      _cleanStage(id, committedOnly: true);
+
+  Future<bool> _cleanStage(String id, {required bool committedOnly}) async {
     return _db.transaction<bool>((tx) async {
       final row = await _operation(tx, id);
-      if (row['phase'] != 'COMMITTED') return false;
-      final binding = _Binding(row, _files);
-      await _committed(tx, row);
-
-      final stage = _files.stage(id);
-      final type = await FileSystemEntity.type(stage.path, followLinks: false);
-      if (type == FileSystemEntityType.notFound) return true;
-      if (type != FileSystemEntityType.file) return false;
-
-      final references = await tx.query(
-        'gpx_operations',
-        columns: ['opId'],
-        where: 'stagePath = ?',
-        whereArgs: [_files.stagePath(id)],
-      );
-      if (references.length != 1 || references.single['opId'] != id) {
+      final committed = row['phase'] == 'COMMITTED';
+      if (committed) {
+        if (row['publishMode'] != 'REUSE') return false;
+      } else if (committedOnly ||
+          !['REJECTED', 'ABORTED'].contains(row['phase']) ||
+          row['publishMode'] != null ||
+          row['sourceKey'] != null ||
+          row['blobSha256'] != null ||
+          row['reason'] is! String ||
+          (row['reason'] as String).trim().isEmpty) {
         return false;
       }
 
-      await _verify(stage, binding, validate: false);
-      await stage.delete();
+      final claim = await _stageClaim(tx, id);
+      if (claim == null || row['stagePath'] != _files.stagePath(id)) {
+        return false;
+      }
+      await _files.checkParents();
+      final stage = _files.stage(id);
+      final witness = _files.witness(id, claim['token'] as String);
+      final stageType = FileSystemEntity.typeSync(
+        stage.path,
+        followLinks: false,
+      );
+      final witnessType = FileSystemEntity.typeSync(
+        witness.path,
+        followLinks: false,
+      );
+      final absent = stageType == FileSystemEntityType.notFound &&
+          witnessType == FileSystemEntityType.notFound;
+      if (claim['state'] == 'DONE') return absent;
+      if (claim['state'] != 'CLEAN') return false;
+
+      if (!absent) {
+        // Missing either name loses the proof. In particular a recreated
+        // stage after an interrupted directory sync cannot be removed.
+        if (!GpxFiles.sameRegularFile(stage, witness)) return false;
+        await GpxFiles.requireFile(witness);
+        if (committed) {
+          final binding = _Binding(row, _files);
+          await _committed(tx, row);
+          await _verify(stage, binding, validate: false);
+        } else {
+          final length = claim['partialLength'];
+          final sha = claim['partialSha'];
+          if (length is! int ||
+              length < 0 ||
+              length > gpxMaxBytes ||
+              sha is! String) {
+            return false;
+          }
+          GpxFiles.checkSha(sha);
+          final actual = await _fingerprint(stage);
+          if (actual == null || !actual.matches(length, sha)) return false;
+        }
+
+        // Keep the SQLite writer lock. No asynchronous gap between the
+        // final identity comparison and unlinking the two private names.
+        await _files.checkParents();
+        if (!GpxFiles.sameRegularFile(stage, witness)) return false;
+        witness.deleteSync();
+        stage.deleteSync();
+      }
+
+      // A failed barrier leaves CLEAN durable. If both names are absent,
+      // retry the barrier alone, without touching any other file.
       _receipt(await _files.persistence.syncDirectory(_files.staging));
+      final changed = await tx.update(
+        'gpx_stage_claims',
+        {'state': 'DONE'},
+        where: "opId = ? AND token = ? AND state = 'CLEAN'",
+        whereArgs: [id, claim['token']],
+      );
+      if (changed != 1) {
+        throw GpxPending(id, 'Cleanup intent changed');
+      }
       return true;
     }, exclusive: true);
   }

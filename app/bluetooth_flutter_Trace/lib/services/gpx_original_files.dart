@@ -73,6 +73,19 @@ typedef _MoveDart = int Function(
   int,
 );
 
+typedef _LinkNative = Int32 Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _LinkDart = int Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _HardLinkNative = Int32 Function(
+  Pointer<Utf16>,
+  Pointer<Utf16>,
+  Pointer<Void>,
+);
+typedef _HardLinkDart = int Function(
+  Pointer<Utf16>,
+  Pointer<Utf16>,
+  Pointer<Void>,
+);
+
 class NativeGpxPersistence implements GpxPersistence {
   NativeGpxPersistence({this.windowsDirectoryBarrier});
 
@@ -85,6 +98,34 @@ class NativeGpxPersistence implements GpxPersistence {
     if (Platform.isAndroid) return DynamicLibrary.open('libc.so');
     if (Platform.isLinux) return DynamicLibrary.open('libc.so.6');
     throw UnsupportedError('No native GPX persistence primitive');
+  }
+
+  /// A second private name pins the exact file object across a restart.
+  /// Failure grants no authority to remove either path.
+  static bool pinStage(File stage, File witness) {
+    if (Platform.isWindows) {
+      final link = _kernel.lookupFunction<_HardLinkNative, _HardLinkDart>(
+        'CreateHardLinkW',
+      );
+      final source = stage.path.toNativeUtf16();
+      final target = witness.path.toNativeUtf16();
+      try {
+        return link(target, source, nullptr) != 0;
+      } finally {
+        malloc.free(source);
+        malloc.free(target);
+      }
+    }
+    if (!Platform.isAndroid && !Platform.isLinux) return false;
+    final link = _libc.lookupFunction<_LinkNative, _LinkDart>('link');
+    final source = stage.path.toNativeUtf8();
+    final target = witness.path.toNativeUtf8();
+    try {
+      return link(source, target) == 0;
+    } finally {
+      malloc.free(source);
+      malloc.free(target);
+    }
   }
 
   static void _posixSync(String path, {required bool directory}) {
@@ -353,6 +394,22 @@ class GpxFiles {
   File stage(String opId) {
     checkOp(opId);
     return File(p.join(staging.path, '$opId.tmp'));
+  }
+
+  File witness(String opId, String token) {
+    checkOp(opId);
+    checkOp(token);
+    return File(p.join(staging.path, '.$opId.$token.owner'));
+  }
+
+  static bool sameRegularFile(File first, File second) {
+    for (final file in [first, second]) {
+      if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        return false;
+      }
+    }
+    return FileSystemEntity.identicalSync(first.path, second.path);
   }
 
   File blob(String sha) {
