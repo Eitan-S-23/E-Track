@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -19,6 +20,8 @@ import 'pages/speedometer_page.dart';
 import 'pages/test_notification_page.dart';
 import 'services/database_service.dart';
 import 'services/android_gpx_import.dart';
+import 'services/windows_gpx_import.dart';
+import 'services/windows_gpx_launch.dart' show finishWindowsGpxSecondary;
 import 'services/scan_settings_service.dart';
 import 'services/alert_service.dart';
 import 'services/app_update_service.dart';
@@ -59,8 +62,33 @@ void registerCoreServices() {
   if (!Get.isRegistered<CompanionRuntime>()) Get.put(CompanionRuntime(onShowUi: showApplication), permanent: true);
 }
 
-void main() async {
+void main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  if (Platform.isWindows) {
+    int? secondaryExit;
+    try {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final startup = await WindowsGpxImport.instance.start(arguments);
+      secondaryExit = startup.exitCode;
+    } catch (_) {
+      // Never log paths or prevent an ordinary launch on a GPX setup error.
+      debugPrint('Windows GPX startup unavailable');
+    }
+    // Returning from Dart main alone leaves the Windows message loop alive.
+    // Only a file-only secondary can request exit, after closing its mailbox.
+    if (secondaryExit != null) {
+      await finishWindowsGpxSecondary(secondaryExit, () async {
+        final response = await ServicesBinding.instance.exitApplication(
+          ui.AppExitType.required,
+          secondaryExit,
+        );
+        return response == ui.AppExitResponse.exit;
+      });
+      return;
+    }
+  }
 
   const observation = OtaDeviceObservationConfig.fromBuild;
   await OtaExperimentRuntime.current.initialize(expectedTarget: observation.target);
@@ -72,8 +100,8 @@ void main() async {
   final experiment = OtaExperimentRuntime.current.config;
   if (experiment != null) emitOtaObservation(experiment.observationLine);
 
-  // Windows/Linux/macOS平台数据库初始化
-  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+  // Linux/macOS平台数据库初始化
+  if (Platform.isLinux || Platform.isMacOS) {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   }
