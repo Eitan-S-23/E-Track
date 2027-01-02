@@ -5,12 +5,21 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:sqflite/sqflite.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart'
+    show ConflictAlgorithm, Database, DatabaseExecutor;
 
 import '../models/gpx_original.dart';
 import 'gpx_original_files.dart';
 
 typedef _Row = Map<String, Object?>;
+
+/// A transport failure is not a content rejection. Keep the original
+/// delivery's failure code when the stream fails while a writer owns it.
+final class GpxReadAborted implements Exception {
+  const GpxReadAborted(this.code);
+
+  final String code;
+}
 
 class _Fingerprint {
   const _Fingerprint(this.length, this.sha);
@@ -237,6 +246,17 @@ class GpxOriginalStore {
         CREATE INDEX IF NOT EXISTS gpx_pending_cleanup
         ON gpx_stage_claims(state) WHERE state = 'CLEAN'
       ''');
+      // Additive upgrade. An older WRITING claim has no owner proof and
+      // must never be inferred to be abandoned just because we reopened.
+      await tx.execute('''
+        CREATE TABLE IF NOT EXISTS gpx_delivery_writers(
+          opId TEXT PRIMARY KEY NOT NULL REFERENCES gpx_stage_claims(opId),
+          token TEXT NOT NULL UNIQUE,
+          writerPid INTEGER NOT NULL CHECK(writerPid > 0),
+          processEpoch TEXT,
+          leaseId TEXT NOT NULL UNIQUE
+        )
+      ''');
     }, exclusive: true);
 
     return GpxOriginalStore._(database, files, admission);
@@ -248,9 +268,13 @@ class GpxOriginalStore {
   /// and reuse this operation ID instead of calling begin() again.
   Future<String> begin(GpxOrigin origin) async {
     final id = _newId();
-    final now = _now;
+    await _db.insert('gpx_operations', _initial(id, origin));
+    return id;
+  }
 
-    await _db.insert('gpx_operations', {
+  _Row _initial(String id, GpxOrigin origin) {
+    final now = _now;
+    return {
       'opId': id,
       'sourceType': origin.sourceType,
       'displayFileName': origin.displayFileName,
@@ -261,8 +285,139 @@ class GpxOriginalStore {
       'phase': 'STAGING',
       'createdAtUtcMs': now,
       'updatedAtUtcMs': now,
+    };
+  }
+
+  /// The inbox supplies a durable opId, not a path. Only temporary sources
+  /// include that id in their source key; stable documents retain their token.
+  /// A replay may inspect an existing writer, never take over its claim.
+  Future<GpxOperation> bindDelivery(
+    String id,
+    GpxOrigin origin, {
+    required bool allowCreate,
+    int? byteLength,
+    ({String phase, String reason})? failure,
+    ({String status, String? epoch})? idleHead,
+  }) async {
+    GpxFiles.checkOp(id);
+    if (failure != null &&
+        (!const ['ABORTED', 'REJECTED'].contains(failure.phase) ||
+            !RegExp(r'^ERR_[A-Z0-9_]{1,80}$').hasMatch(failure.reason))) {
+      throw const FormatException('Invalid delivery failure');
+    }
+    final initial = _initial(id, origin);
+    return _db.transaction((tx) async {
+      final rows = await tx.query(
+        'gpx_operations',
+        where: 'opId = ?',
+        whereArgs: [id],
+      );
+      if (rows.isEmpty) {
+        if (!allowCreate) throw GpxPending(id, 'Missing delivery binding');
+        await tx.insert('gpx_operations', initial);
+      }
+      final row = rows.isEmpty ? initial : rows.single;
+      for (final field in const [
+        'sourceType',
+        'originMeta',
+        'deliveryId',
+        'stagePath',
+        'displayFileName',
+        'intakeChannel',
+      ]) {
+        if (row[field] != initial[field]) {
+          throw GpxPending(id, 'Conflicting delivery binding');
+        }
+      }
+      if (row['byteLength'] != null &&
+          byteLength != null &&
+          row['byteLength'] != byteLength) {
+        throw GpxPending(id, 'Conflicting delivery length');
+      }
+      if (row['phase'] == 'STAGING' && failure != null) {
+        // The native failure is durable independently of this DB. Only
+        // the writer may finalize its own claim or authorize its cleanup.
+        if (await _stageClaim(tx, id) != null) return _describe(row);
+        await _transition(tx, id, 'STAGING', failure.phase, {
+          'reason': failure.reason,
+        });
+        return _describe(await _operation(tx, id));
+      }
+      if (row['phase'] == 'STAGING' && rows.isNotEmpty && idleHead != null) {
+        await _reviewInterrupted(tx, row, idleHead);
+        return _describe(await _operation(tx, id));
+      }
+      return _describe(row);
+    }, exclusive: true);
+  }
+
+  File _leaseFile(String id, String token) =>
+      File('${_files.witness(id, token).path}.lease');
+
+  /// Called under the same exclusive transaction as delivery identity checks.
+  /// Neither PID change, a lost Dart isolate, nor EOF alone proves death.
+  Future<void> _reviewInterrupted(
+    DatabaseExecutor tx,
+    _Row row,
+    ({String status, String? epoch}) head,
+  ) async {
+    final id = row['opId'] as String;
+    if (head.status != 'READY' && head.status != 'EOF') return;
+    final claim = await _stageClaim(tx, id);
+    if (claim == null || claim['state'] != 'WRITING') return;
+    final owners = await tx.query(
+      'gpx_delivery_writers',
+      where: 'opId = ? AND token = ?',
+      whereArgs: [id, claim['token']],
+    );
+    if (owners.isEmpty) return;
+    final owner = owners.single;
+    final epoch = owner['processEpoch'] as String?;
+    final writer = owner['writerPid'];
+    if (writer is! int || writer <= 0 || writer == pid ||
+        (epoch == null) != (head.epoch == null) ||
+        (epoch != null && epoch == head.epoch)) {
+      return;
+    }
+    if (epoch != null) {
+      GpxFiles.checkOp(epoch);
+      GpxFiles.checkOp(head.epoch!);
+    }
+    for (final key in const [
+      'sourceKey', 'blobSha256', 'byteLength', 'storageRelPath',
+      'quarantinePath', 'publishMode', 'persistenceEvidence', 'reason',
+    ]) {
+      if (row[key] != null) throw GpxPending(id, 'Partial delivery binding');
+    }
+    if (claim['partialLength'] != null || claim['partialSha'] != null) return;
+    final token = claim['token'] as String;
+    final leaseId = owner['leaseId'] as String;
+    GpxFiles.checkOp(leaseId);
+    final file = _leaseFile(id, token);
+    await _files.checkParents();
+    try {
+      // Read-only, nonblocking. A live writer in another process holds the
+      // exclusive lock until it finishes publishing or leaves intake.
+      await GpxFiles.requireFile(file);
+      final probe = await file.open();
+      try {
+        await probe.lock(FileLock.shared, 0, 1);
+        if (await probe.length() != leaseId.length ||
+            ascii.decode(await probe.read(leaseId.length)) != leaseId) {
+          throw GpxPending(id, 'Changed writer lease');
+        }
+      } finally {
+        await probe.close();
+      }
+    } on FileSystemException {
+      throw GpxPending(id, 'Writer live or lease unavailable');
+    }
+    // No file operation follows this decision. Retain the stage, witness,
+    // lease, original token and owner record; REVIEW never authorizes cleanup.
+    await _finishWriter(tx, id, token, 'REVIEW');
+    await _transition(tx, id, 'STAGING', 'ABORTED', {
+      'reason': 'ERR_INTAKE_UNBOUND',
     });
-    return id;
   }
 
   Future<_Row> _operation(DatabaseExecutor executor, String id) async {
@@ -353,7 +508,65 @@ class GpxOriginalStore {
 
   /// Claim before creating a file or subscribing to the input stream.
   /// A stale callback cannot recreate a consumed staging path.
-  Future<GpxOriginal> receive(String id, Stream<List<int>> input) async {
+  Future<GpxOriginal> receive(String id, Stream<List<int>> input) =>
+      _receive(id, input);
+
+  /// Only the Android inbox can supply a matching idle head after restart.
+  /// Use a separate inode: closing the data or witness descriptor can
+  /// release POSIX process locks on the same file.
+  Future<GpxOriginal> receiveDelivery(
+    String id,
+    Stream<List<int>> input, {
+    required String? processEpoch,
+  }) async {
+    if (processEpoch != null) GpxFiles.checkOp(processEpoch);
+    final leaseId = _newId();
+    RandomAccessFile? lease;
+    late File file;
+    try {
+      return await _receive(id, input, (tx, token) async {
+        await _files.checkParents();
+        file = _leaseFile(id, token);
+        await file.create(exclusive: true);
+        final handle = await file.open(mode: FileMode.writeOnlyAppend);
+        lease = handle;
+        await handle.lock(FileLock.exclusive, 0, 1);
+        await handle.writeFrom(ascii.encode(leaseId));
+        await handle.flush();
+        // Publish proof and WRITING together, before the first read.
+        await tx.insert('gpx_delivery_writers', {
+          'opId': id,
+          'token': token,
+          'writerPid': pid,
+          'processEpoch': processEpoch,
+          'leaseId': leaseId,
+        });
+      });
+    } finally {
+      final handle = lease;
+      if (handle != null) {
+        await handle.close();
+        // A failed binding deliberately keeps its lease. Never remove an
+        // earlier process's marker or any file with an unproven identity.
+        final claim = await _stageClaim(_db, id);
+        if (claim != null && claim['state'] != 'WRITING' &&
+            claim['state'] != 'REVIEW') {
+          await _files.checkParents();
+          await GpxFiles.requireFile(file);
+          if (await file.length() == leaseId.length &&
+              await file.readAsString() == leaseId) {
+            await file.delete();
+          }
+        }
+      }
+    }
+  }
+
+  Future<GpxOriginal> _receive(
+    String id,
+    Stream<List<int>> input, [
+    Future<void> Function(DatabaseExecutor tx, String token)? onClaim,
+  ]) async {
     final token = _newId();
     final row = await _db.transaction<_Row?>((tx) async {
       final current = await _operation(tx, id);
@@ -369,6 +582,7 @@ class GpxOriginalStore {
         'token': token,
         'state': 'WRITING',
       });
+      if (onClaim != null) await onClaim(tx, token);
       return current;
     }, exclusive: true);
     if (row == null) return replay(id);
@@ -476,9 +690,11 @@ class GpxOriginalStore {
           'STAGING',
           rejected ? 'REJECTED' : 'ABORTED',
           {
-            'reason': error is GpxRejected
-                ? error.code
-                : 'ERR_INTAKE_INCOMPLETE',
+            'reason': switch (error) {
+              GpxRejected() => error.code,
+              GpxReadAborted() => error.code,
+              _ => 'ERR_INTAKE_INCOMPLETE',
+            },
           },
         );
       }, exclusive: true);

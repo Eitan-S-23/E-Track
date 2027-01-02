@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -17,6 +18,7 @@ import 'pages/saved_devices_page.dart';
 import 'pages/speedometer_page.dart';
 import 'pages/test_notification_page.dart';
 import 'services/database_service.dart';
+import 'services/android_gpx_import.dart';
 import 'services/scan_settings_service.dart';
 import 'services/alert_service.dart';
 import 'services/app_update_service.dart';
@@ -39,6 +41,7 @@ void showApplication() {
   if (_applicationVisible) return;
   _applicationVisible = true;
   runApp(const MyApp());
+  if (Platform.isAndroid) unawaited(AndroidGpxImport.instance.start());
 }
 
 void registerCoreServices() {

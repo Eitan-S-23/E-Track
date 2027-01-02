@@ -17,6 +17,8 @@ import java.io.File
 class MainActivity: FlutterActivity() {
     private var deepLinkChannel: MethodChannel? = null
     private var appUpdateChannel: MethodChannel? = null
+    private val gpxImports by lazy { GpxImportBridge.shared(applicationContext) }
+    internal val gpxIntake by lazy { GpxIntake(gpxImports::enqueue) }
 
     override fun provideFlutterEngine(context: Context): FlutterEngine? =
         FlutterEngineCache.getInstance().get(DeviceOtaBridge.ENGINE_ID)
@@ -27,10 +29,21 @@ class MainActivity: FlutterActivity() {
         CompanionLifecycle.created(applicationContext, intent)
         val original = intent
         val internal = DeviceOtaBridge.isInternalOpen(original)
-        if (internal) setIntent(withoutInternalUri(original))
+        gpxIntake.restore(savedInstanceState)
+        if (internal) {
+            setIntent(withoutInternalUri(original))
+        } else {
+            gpxIntake.external(original, cold = true, restored = savedInstanceState != null)
+                ?.let { setIntent(it) }
+        }
         // Flutter reads the initial Intent during this call, before configuration.
         super.onCreate(savedInstanceState)
         if (internal) DeviceOtaBridge.consumeOpen(original)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        gpxIntake.save(outState)
+        super.onSaveInstanceState(outState)
     }
 
     private fun withoutInternalUri(intent: Intent): Intent = Intent(intent).setData(null)
@@ -40,6 +53,7 @@ class MainActivity: FlutterActivity() {
         CompanionLifecycle.ui(applicationContext, "resumed")
         DeviceOtaBridge.lifecycle(this, true)
         CompanionBridge.lifecycle(this, true)
+        gpxImports.lifecycle(this, true)
         if (CompanionBridge.enabled(applicationContext)) {
             try {
                 CompanionBridge.restore(applicationContext)
@@ -54,6 +68,7 @@ class MainActivity: FlutterActivity() {
         CompanionLifecycle.ui(applicationContext, "paused")
         DeviceOtaBridge.lifecycle(this, false)
         CompanionBridge.lifecycle(this, false)
+        gpxImports.lifecycle(this, false)
         super.onPause()
     }
 
@@ -63,6 +78,7 @@ class MainActivity: FlutterActivity() {
     }
 
     override fun onDestroy() {
+        gpxImports.lifecycle(this, false)
         CompanionLifecycle.ui(applicationContext, if (isChangingConfigurations) "recreated" else "destroyed")
         super.onDestroy()
     }
@@ -72,6 +88,7 @@ class MainActivity: FlutterActivity() {
         DeviceOtaBridge.install(flutterEngine, this)
         CompanionBridge.install(flutterEngine, applicationContext, this)
         AppPatchBridge.install(flutterEngine, applicationContext)
+        gpxImports.install(flutterEngine.dartExecutor.binaryMessenger)
         deepLinkChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             DEEP_LINK_CHANNEL
@@ -127,7 +144,8 @@ class MainActivity: FlutterActivity() {
 
     override fun onNewIntent(intent: Intent) {
         val internal = DeviceOtaBridge.isInternalOpen(intent)
-        val delivered = if (internal) withoutInternalUri(intent) else intent
+        val file = if (internal) null else gpxIntake.external(intent, cold = false)
+        val delivered = if (internal) withoutInternalUri(intent) else file ?: intent
         // Still deliver to embedding/plugins, but never auto-route the private URI.
         super.onNewIntent(delivered)
         setIntent(delivered)
@@ -135,6 +153,7 @@ class MainActivity: FlutterActivity() {
             DeviceOtaBridge.consumeOpen(intent)
             return
         }
+        if (file != null) return
         intent.dataString?.let { link ->
             deepLinkChannel?.invokeMethod("onDeepLink", link)
         }
@@ -149,6 +168,7 @@ class MainActivity: FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         CompanionBridge.activityResult(applicationContext, requestCode, resultCode)
+        gpxIntake.result(requestCode, resultCode, data)
     }
 
     private fun getAppInfo(): Map<String, Any> = CompanionBridge.appInfo(applicationContext)
